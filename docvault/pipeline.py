@@ -3,17 +3,19 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import links, sarif
+from . import legacy, links, sarif  # legacy adds .pdf, .doc, .xls and .ppt to CONVERTERS.
 from .convert import CONVERTERS, ZIP_TYPES
 from .scan import ignore_marks, is_ignored, scan_text
 from .split import split_text
 
 MANIFEST = ".docvault-manifest.json"
 MANIFEST_VERSION = 1
+CHECKPOINT = 250  # Files between progress lines and manifest saves.
 
 
 def _front(source, sha, parts):
@@ -66,8 +68,12 @@ def _work(task):
         out_dir = Path(out_dir)
         files, body, sha = _convert(Path(src), Path(source), out_dir, max_chars, sha, limits)
         found = []
-        for f in files:
+        # The index stub of a split output holds only file names, so it is not scanned.
+        for f in files[1:] if len(files) > 1 else files:
             text = f.read_text(encoding="utf-8")
+            # Blank the front matter. Its source path is not document text. Line numbers stay.
+            end = text.index("\n---\n", 3) + 5
+            text = "\n" * text.count("\n", 0, end) + text[end:]
             marks = ignore_marks(text)
             for item in scan_text(text, scope=source):
                 item["file"] = f.relative_to(out_dir).as_posix()
@@ -84,11 +90,12 @@ def _work(task):
 
 
 def _map(tasks, jobs):
-    """Run the tasks. The result order always equals the task order."""
+    """Run the tasks and give each result when it is ready, in task order."""
     if jobs > 1 and len(tasks) > 1:
         with ProcessPoolExecutor(max_workers=min(jobs, 32)) as ex:
-            return list(ex.map(_work, tasks, chunksize=1))
-    return [_work(t) for t in tasks]
+            yield from ex.map(_work, tasks, chunksize=1)
+    else:
+        yield from map(_work, tasks)
 
 
 def _valid_entry(e):
@@ -156,12 +163,13 @@ def _save_baseline(path, items):
 
 
 def run(in_dir, out_dir, max_chars=20000, incremental=False, jobs=1, baseline=None,
-        update_baseline=False, sarif_path=None, limits=None):
+        update_baseline=False, sarif_path=None, limits=None, skip_ext=()):
     """Convert in_dir into out_dir. Return a summary dict and write the reports.
 
     incremental: skip unchanged sources and delete the outputs of removed ones.
     jobs: worker processes. The output does not depend on this number.
     baseline: JSON file of known finding fingerprints to hide.
+    skip_ext: extensions to leave for a later run, for example ('.doc', '.xls').
     """
     in_dir, out_dir = Path(in_dir), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -173,23 +181,33 @@ def run(in_dir, out_dir, max_chars=20000, incremental=False, jobs=1, baseline=No
                    key=lambda p: p.relative_to(in_dir).as_posix())
     for src in files:
         source = src.relative_to(in_dir).as_posix()
-        if src.suffix.lower() not in CONVERTERS:
+        # A name that starts with "~$" is the lock file of an open Office document.
+        ext = src.suffix.lower()
+        if ext not in CONVERTERS or ext in skip_ext or src.name.startswith("~$"):
             skipped.append(source)
             continue
         present.add(source)
         sha = None
-        if incremental:
-            sha = hashlib.sha256(src.read_bytes()).hexdigest()
-            e = entries.get(source)
-            if reuse and e and e["sha256"] == sha and all((out_dir / o).is_file()
-                                                           for o in e["outputs"]):
+        e = entries.get(source)
+        if reuse and e:  # A new source needs no hash here. Its worker makes the hash.
+            try:
+                sha = hashlib.sha256(src.read_bytes()).hexdigest()
+            except OSError:
+                sha = None  # The worker reads the file again and records the error.
+            if e["sha256"] == sha and all((out_dir / o).is_file() for o in e["outputs"]):
                 final[source] = e
                 continue
         tasks.append((str(src), source, str(out_dir), max_chars, sha, limits))
     unchanged = sorted(final)
 
     converted, errors = [], []
-    for r in _map(tasks, max(jobs, 1)):
+    for n, r in enumerate(_map(tasks, max(jobs, 1)), 1):
+        if n % CHECKPOINT == 0:
+            print(f"docvault: {n} of {len(tasks)} files done", file=sys.stderr, flush=True)
+            # An interrupted run continues from the last save. The manifest grows with the
+            # run, so a large run saves less frequently (50 saves at most, 250 files at least).
+            if incremental and n % (CHECKPOINT * max(len(tasks) // (50 * CHECKPOINT), 1)) == 0:
+                _save_manifest(out_dir, max_chars, final)
         if "error" in r:
             errors.append({"file": r["source"], "error": r["error"]})
             if r["source"] in entries:  # The old output is stale now.
