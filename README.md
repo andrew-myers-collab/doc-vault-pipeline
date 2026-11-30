@@ -6,7 +6,7 @@ Teams keep knowledge in Word, Excel and PowerPoint files that search tools and l
 
 ## Quick start
 
-Needs Python 3.9 or later. No dependencies.
+Needs Python 3.10 or later. The core has no dependencies. Two format groups are optional: `.pdf` needs `pip install pypdf`, and `.doc`, `.xls` and `.ppt` need Microsoft Office on Windows.
 
 ```
 py -3 -m docvault demo
@@ -17,7 +17,7 @@ This generates synthetic documents in `demo_out/input`, converts them to `demo_o
 ```
 py -3 -m docvault convert IN_DIR OUT_DIR [--max-chars 20000] [--incremental] [--jobs 4]
         [--baseline FILE [--update-baseline]] [--sarif FILE] [--fail-on-findings]
-        [--max-unzipped-mb 256] [--max-zip-ratio 200]
+        [--max-unzipped-mb 256] [--max-zip-ratio 200] [--skip-ext .doc,.xls,.ppt]
 ```
 
 Other command: `py -3 -m docvault samples OUT_DIR` writes only the sample documents. Run the tests with `py -3 -m unittest discover -s tests`.
@@ -66,12 +66,18 @@ converted: 2026-11-30T21:07:57Z
 
 Without `--incremental` the run is a full rebuild. It does not read or write the manifest and removes nothing.
 
+### Large runs
+
+A run prints a progress line to stderr after each 250 files. With `--incremental` it also saves the manifest at intervals, so an interrupted run continues from the last save. A file that it cannot read is listed under `errors` and the run goes on. Office lock files (`~$name.docx`) are skipped. `--skip-ext .doc,.xls,.ppt` leaves those types for a later run; an incremental run without the option then converts only them. Note: with `--incremental`, a later run with `--skip-ext` removes the outputs of the types it skips.
+
 ### More formats
 
 - `.eml`: subject, From, To, Cc and Date, the best text body (plain first, then HTML), and a list of attachment names. Attachments are not read.
 - Word: header and footer text (quoted lines at the top and bottom, repeated text once), merged cells (`gridSpan`, `vMerge`), several paragraphs per cell, nested tables flattened to text.
 - Excel: cells with a date or time number format become ISO text (`2026-01-15`, `2026-03-02 09:30:00`, `18:00:00`). Built-in and custom formats and the 1904 date system work. A plain number stays a number.
 - HTML: `<a href>` becomes a Markdown link, so the link index sees it.
+- PDF: the text layer of each page under a `## Page N` heading, read with `pypdf`. A PDF with no text layer (a scan) or with a password is listed under `errors`. There is no OCR.
+- Binary Office (`.doc`, `.xls`, `.ppt`): `docvault/office_convert.ps1` has the installed Office save a temporary copy as `.docx`, `.xlsx` or `.pptx`, then the standard converter reads the copy. Office opens the copy read-only with macros disabled and never opens the source file. A file with a password or a damaged file is listed under `errors`. A file that does not finish in 180 seconds is stopped and listed under `errors`.
 
 ### Link index, backlinks and tags
 
@@ -120,6 +126,7 @@ The file is recorded under `errors` as `ZipBombError` and the run goes on. Pytho
 ## Design notes
 
 - `.docx`, `.xlsx` and `.pptx` are zip files of XML. `convert.py` reads them with `zipfile` and `xml.etree`. No third-party library.
+- `legacy.py` holds the converters that need something outside the standard library (`pypdf`, Microsoft Office). Without them, those files are listed under `errors` and the other formats still convert.
 - Output goes to `<source path>.md`, so `a.docx` and `a.xlsx` do not collide.
 - Output longer than `--max-chars` splits on line boundaries into `<name>.parts/<name>.partNN.md`. The main `.md` file becomes an index stub that links the parts. Every part repeats the front matter.
 - The scanner runs on the written output files, parts included, so line numbers match the files you open.
@@ -141,7 +148,9 @@ The file is recorded under `errors` as `ZipBombError` and the run goes on. Pytho
 - Links come from Markdown-style text only (txt, csv, html, eml bodies, and text typed that way in Office files). Word hyperlink relationships are not read.
 - Incremental mode trusts the hash taken before conversion. A file that changes during a run is picked up on the next run. It does not check that an existing output file has the right content, only that it exists.
 - The zip guard uses the sizes in the zip directory and does not look inside nested archives.
-- Legacy `.doc`, `.xls`, `.ppt` and `.pdf` are skipped and listed in the summary.
+- PDF: text layer only. No OCR, no tables, and the line order follows the file, which can differ from the page.
+- Binary Office: one Office start per file, so it is slow (some seconds per file). PowerPoint has one instance per user. Do not use PowerPoint during a run, and keep `--jobs 1` when the input holds `.ppt` files that can time out, because the stop of one file can stop the others.
+- Other types (for example `.msg`, `.rtf`, `.docm`, `.xlsm`, images) are skipped and listed in the summary.
 
 ## Data
 

@@ -40,6 +40,8 @@ def main(argv=None):
     c.add_argument("--incremental", action="store_true",
                    help="skip unchanged files and delete the outputs of removed sources")
     c.add_argument("--jobs", type=int, default=1, help="worker processes (default 1)")
+    c.add_argument("--skip-ext", default="", metavar="LIST",
+                   help="extensions to leave for a later run, for example .doc,.xls,.ppt")
     c.add_argument("--baseline", metavar="FILE", help="JSON file of known findings to hide")
     c.add_argument("--update-baseline", action="store_true",
                    help="write the current findings to the --baseline file")
@@ -72,6 +74,8 @@ def main(argv=None):
             ap.error("--update-baseline needs --baseline FILE")
         opts = {"incremental": args.incremental, "jobs": args.jobs, "baseline": args.baseline,
                 "update_baseline": args.update_baseline, "sarif_path": args.sarif,
+                "skip_ext": {"." + e.strip().lower().lstrip(".")
+                             for e in args.skip_ext.split(",") if e.strip()},
                 "limits": {"max_unzipped": args.max_unzipped_mb * MB,
                            "max_ratio": args.max_zip_ratio}}
     try:
