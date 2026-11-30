@@ -1,4 +1,5 @@
 """Detect plaintext secrets in text. Findings carry redacted previews only."""
+import hashlib
 import math
 import re
 from collections import Counter
@@ -17,6 +18,9 @@ PATTERNS = [
     ("high_entropy", re.compile(r"[A-Za-z0-9+/=_\-]{24,}"), 0),
 ]
 ENTROPY_MIN = 4.0
+# Inline suppression: "docvault:ignore", "docvault:ignore-next-line", or either one
+# followed by a kind list such as "docvault:ignore[high_entropy,bearer_token]".
+IGNORE = re.compile(r"docvault:ignore(-next-line)?(?:\[([a-z_,\s]+)\])?")
 
 
 def entropy(s):
@@ -37,8 +41,31 @@ def redact(value, kind):
     return f"{value[:4]}[REDACTED:{len(value)}]"
 
 
-def scan_text(text):
-    """Return findings as dicts with kind, line and a redacted preview."""
+def fingerprint(scope, kind, value):
+    """A short stable id for one secret in one source. It survives line moves."""
+    key = "\x1f".join((scope, kind, value))
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def ignore_marks(text):
+    """Map line number to the set of kinds that inline markers ignore ('*' means all)."""
+    marks = {}
+    for n, line in enumerate(text.split("\n"), 1):
+        for m in IGNORE.finditer(line):
+            kinds = {k.strip() for k in m.group(2).split(",")} if m.group(2) else {"*"}
+            marks.setdefault(n + (1 if m.group(1) else 0), set()).update(kinds)
+    return marks
+
+
+def is_ignored(finding, marks):
+    kinds = marks.get(finding["line"], ())
+    return "*" in kinds or finding["kind"] in kinds
+
+
+def scan_text(text, scope=""):
+    """Return findings as dicts with kind, line, a redacted preview and a fingerprint.
+
+    The scope (normally the source path) is part of the fingerprint."""
     findings, taken = [], []
     for kind, rx, grp in PATTERNS:
         for m in rx.finditer(text):
@@ -60,6 +87,7 @@ def scan_text(text):
                 preview = preview[:117] + "..."
             taken.append((s, e))
             findings.append({"kind": kind, "line": text.count("\n", 0, s) + 1,
-                             "preview": preview})
+                             "preview": preview,
+                             "fingerprint": fingerprint(scope, kind, value)})
     findings.sort(key=lambda f: (f["line"], f["kind"]))
     return findings

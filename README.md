@@ -10,10 +10,12 @@ Needs Python 3.9 or later. No dependencies.
 py -3 -m docvault demo
 ```
 
-This generates synthetic documents in `demo_out/input`, converts them to `demo_out/vault`, and prints the findings. To convert your own folder:
+This generates synthetic documents in `demo_out/input`, converts them to `demo_out/vault` (incrementally, then a second time to show the skip), and prints the findings. It also writes `demo_out/findings.sarif` and the link index `demo_out/vault/links.md`. To convert your own folder:
 
 ```
-py -3 -m docvault convert IN_DIR OUT_DIR [--max-chars 20000]
+py -3 -m docvault convert IN_DIR OUT_DIR [--max-chars 20000] [--incremental] [--jobs 4]
+        [--baseline FILE [--update-baseline]] [--sarif FILE] [--fail-on-findings]
+        [--max-unzipped-mb 256] [--max-zip-ratio 200]
 ```
 
 Other command: `py -3 -m docvault samples OUT_DIR` writes only the sample documents. Run the tests with `py -3 -m unittest discover -s tests`.
@@ -21,13 +23,17 @@ Other command: `py -3 -m docvault samples OUT_DIR` writes only the sample docume
 ## Sample output (real run of the demo)
 
 ```
-Converted 7 files, skipped 1, errors 0, findings 5
-  engineering/deploy_runbook.docx.md:13 [cloud_access_key] Service account key: AKIA[REDACTED:20]
-  engineering/deploy_runbook.docx.md:15 [connection_password] Connection: Server=db.example.test;Database=demo;User Id=demo_user;Password=Dem0[REDACTED:13]
+Converted 9 files, skipped 1, errors 0, findings 5
+Suppressed: 1 (inline 1, baseline 0)
+  engineering/deploy_runbook.docx.md:15 [cloud_access_key] Service account key: AKIA[REDACTED:20]
+  engineering/deploy_runbook.docx.md:17 [connection_password] Connection: Server=db.example.test;Database=demo;User Id=demo_user;Password=Dem0[REDACTED:13]
   engineering/kickoff.pptx.md:14 [high_entropy] - Shared secret: q8Zk[REDACTED:31]
   engineering/notes.txt.md:10 [private_key] [REDACTED PRIVATE KEY BLOCK]
   finance/budget.xlsx.md:18 [bearer_token] | api_token | Bearer eyJh[REDACTED:59] |
 Report: demo_out\vault\findings.md
+Second run (incremental): converted 0, unchanged 9
+SARIF: demo_out\findings.sarif
+Link index: demo_out\vault\links.md
 ```
 
 Each output file looks like this:
@@ -44,6 +50,71 @@ converted: 2026-11-30T21:07:57Z
 | Acme Supply | Net 30 |
 ```
 
+## Features
+
+### Incremental mode
+
+`--incremental` keeps a manifest, `OUT_DIR/.docvault-manifest.json`, with the SHA-256 of each source, the files written, and the findings, links and tags found. On the next run:
+
+- A source with the same hash and all its outputs present is skipped. Its findings still appear in the reports.
+- A source that changed or lost an output is converted again.
+- A source that was deleted has its outputs removed. This includes `.parts` folders and folders left empty.
+- A source that now fails to convert has its stale outputs removed and is listed under `errors`.
+- A different `--max-chars` converts everything again. A missing, damaged or edited manifest never deletes files outside `OUT_DIR`.
+
+Without `--incremental` the run is a full rebuild. It does not read or write the manifest and removes nothing.
+
+### More formats
+
+- `.eml`: subject, From, To, Cc and Date, the best text body (plain first, then HTML), and a list of attachment names. Attachments are not read.
+- Word: header and footer text (quoted lines at the top and bottom, repeated text once), merged cells (`gridSpan`, `vMerge`), several paragraphs per cell, nested tables flattened to text.
+- Excel: cells with a date or time number format become ISO text (`2026-01-15`, `2026-03-02 09:30:00`, `18:00:00`). Built-in and custom formats and the 1904 date system work. A plain number stays a number.
+- HTML: `<a href>` becomes a Markdown link, so the link index sees it.
+
+### Link index, backlinks and tags
+
+Every run writes `OUT_DIR/links.md` and `links.json`. They hold, for each source: its tags, the links it makes (resolved, external or broken), and the sources that link to it. A tag index lists every tag with its sources.
+
+- Links come from the converted text: `[text](path)` and `[[wiki links]]`. Paths resolve against the source folder, or the vault root when they start with `/`. A target may end in `.md` (the output name). A wiki link matches a source path, file name or stem when exactly one source fits. Two matches are reported as `ambiguous`.
+- Tags are `#word` tokens (`#q1-planning`, `#team/ops`). They need a letter first and whitespace or a line start before them. Code spans, headings (`# Title`) and `#123` do not count.
+- External links keep scheme, host, port and path. User info, query and fragment are dropped, so a URL that holds a credential does not reach the index.
+
+### Known findings: baseline and inline markers
+
+A finding has a fingerprint: a 16-character hash of the source path, the kind and the secret value. It does not change when the line moves.
+
+- `--baseline FILE` hides findings whose fingerprint is in the file. They stay in `findings.json` under `suppressed`.
+- `--baseline FILE --update-baseline` writes the current findings to the file (source, kind, fingerprint; no previews). Stale entries drop out. The summary field `baseline_stale` counts entries that no longer match anything.
+- A marker in the source text hides findings on its line: `docvault:ignore`. `docvault:ignore-next-line` hides the next line. Add `[kind,kind]` to limit it, for example `docvault:ignore[high_entropy]`. Put the marker in any visible text: a txt line, a Word paragraph, a spreadsheet cell next to the secret, an email line. An HTML comment is dropped by the converter and does not work.
+
+```
+Legacy key, already rotated: AKIAIOSFODNN7EXAMPLE  docvault:ignore
+```
+
+### CI: SARIF and exit codes
+
+`--sarif FILE` writes SARIF 2.1.0: one rule per finding kind, one result per finding (`error` for keys, tokens and passwords, `warning` for high entropy), the output file and line, the fingerprint as `partialFingerprints`, and previews that are already redacted. Suppressed findings are included with a `suppressions` entry. Conversion errors go in the invocation notifications.
+
+Exit codes: `0` success, `1` a file failed to convert, `2` bad usage or a missing baseline file, `3` unhidden findings when `--fail-on-findings` is set. Code 1 wins over 3. `--update-baseline` never returns 3.
+
+```
+py -3 -m docvault convert docs vault --incremental --baseline known.json --sarif out.sarif --fail-on-findings
+```
+
+### Zip-bomb guard
+
+`.docx`, `.xlsx` and `.pptx` are checked before any part is read. The tool rejects an archive when:
+
+- the declared unzipped size is over `--max-unzipped-mb` (default 256 MB, all parts together), or
+- one part of 1 MiB or more compresses better than `--max-zip-ratio` (default 200:1), or
+- it holds more than 10,000 parts.
+
+The file is recorded under `errors` as `ZipBombError` and the run goes on. Python limits each read to the size in the zip directory, so a false size in the header cannot make the tool read more.
+
+### Parallel conversion
+
+`--jobs N` converts with N worker processes. Workers convert, write and scan one source each. The main process merges the results in sorted source order, so the vault, reports, link index and SARIF are the same for every N (except the `converted:` time stamp). `--jobs 1`, the default, uses no extra process.
+
 ## Design notes
 
 - `.docx`, `.xlsx` and `.pptx` are zip files of XML. `convert.py` reads them with `zipfile` and `xml.etree`. No third-party library.
@@ -53,16 +124,22 @@ converted: 2026-11-30T21:07:57Z
 - Detectors: private key blocks, cloud access keys (AWS `AKIA`/`ASIA`, Google `AIza`, Azure `AccountKey=`), passwords in connection strings and URLs, bearer tokens, and high-entropy tokens (24+ characters, mixed case and digits, Shannon entropy of 4.0 or more).
 - Previews show at most the first 4 characters of a secret plus its length. Private keys show no characters. `findings.md` and `findings.json` hold the findings.
 - One file that fails to convert is recorded under `errors` and does not stop the run.
+- The sample generator writes zip files with a fixed timestamp, so the same sample gives the same hash on every run.
 
 ## Limits
 
 - Regex detection. It misses secrets in unusual formats and flags some random-looking identifiers.
 - The 4-character prefix in a preview can still reveal a short or guessable secret. Treat the report as sensitive.
-- Word: headings, lists, tables and plain text only. No images, comments, headers or footers.
-- Excel: stored values only. No formulas, number formats, or dates (dates appear as serial numbers).
+- A fingerprint is a truncated hash of the secret. Someone who holds the baseline file could test guesses for a weak password. Keep the baseline in a private repository.
+- Anyone who edits a source can add `docvault:ignore` and hide a secret. Review the baseline file and the markers like code. A marker works inside one output file; it does not reach across a split point.
+- Word: headings, lists, tables, headers and footers. No images, comments, footnotes or text boxes. Page-number fields are not text. Tables inside content controls (`w:sdt`) are skipped.
+- Excel: stored values and dates only. No formulas. Other number formats (currency, percent) show the raw number. An elapsed-time format such as `[h]:mm` shows the time of day, not the total hours.
 - PowerPoint: slide text only. The first text on a slide is used as the title. No notes.
+- Email: no attachment content, no inline images, and the header list is fixed to From, To, Cc and Date.
+- Links come from Markdown-style text only (txt, csv, html, eml bodies, and text typed that way in Office files). Word hyperlink relationships are not read.
+- Incremental mode trusts the hash taken before conversion. A file that changes during a run is picked up on the next run. It does not check that an existing output file has the right content, only that it exists.
+- The zip guard uses the sizes in the zip directory and does not look inside nested archives.
 - Legacy `.doc`, `.xls`, `.ppt` and `.pdf` are skipped and listed in the summary.
-- Zip-based formats are not checked for zip bombs.
 
 ## Data
 
