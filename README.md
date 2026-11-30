@@ -1,5 +1,7 @@
 # doc-vault-pipeline
 
+[![ci](https://github.com/andrew-myers-collab/doc-vault-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/andrew-myers-collab/doc-vault-pipeline/actions/workflows/ci.yml)
+
 Teams keep knowledge in Word, Excel and PowerPoint files that search tools and language models cannot read well, and those files often hold pasted passwords and keys. `docvault` converts a folder of office documents into a Markdown vault with source, hash and date front matter, and scans every output file for plaintext secrets. It writes a findings report with redacted previews.
 
 ## Quick start
