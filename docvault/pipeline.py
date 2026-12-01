@@ -15,6 +15,7 @@ from .split import split_text
 
 MANIFEST = ".docvault-manifest.json"
 MANIFEST_VERSION = 1
+DEFAULT_OPTS = {"comments": True, "formulas": False, "attachments": False}
 CHECKPOINT = 250  # Files between progress lines and manifest saves.
 
 
@@ -26,10 +27,18 @@ def _front(source, sha, parts):
     return "\n".join(lines + ["---", ""])
 
 
-def _convert(src, rel, out_dir, max_chars, sha=None, limits=None):
+def _call(ext, src, limits, opts):
+    """Run the converter of one type with the options that it knows."""
+    opts = {**DEFAULT_OPTS, **(opts or {})}
+    kw = {".docx": {"comments": opts["comments"]}, ".doc": {"comments": opts["comments"]},
+          ".xlsx": {"formulas": opts["formulas"]}, ".xls": {"formulas": opts["formulas"]},
+          ".eml": {"attachments": opts["attachments"]}}.get(ext, {})
+    return CONVERTERS[ext](src, limits, **kw) if ext in ZIP_TYPES else CONVERTERS[ext](src, **kw)
+
+
+def _convert(src, rel, out_dir, max_chars, sha=None, limits=None, opts=None):
     """Convert one file. Return (Markdown files written, body text, sha256)."""
-    ext = src.suffix.lower()
-    body = CONVERTERS[ext](src, limits) if ext in ZIP_TYPES else CONVERTERS[ext](src)
+    body = _call(src.suffix.lower(), src, limits, opts)
     sha = sha or hashlib.sha256(src.read_bytes()).hexdigest()
     source = rel.as_posix()
     target = out_dir / (source + ".md")
@@ -63,10 +72,10 @@ def convert_file(src, rel, out_dir, max_chars):
 
 def _work(task):
     """Convert and scan one source. Runs in a worker process. Never raises."""
-    src, source, out_dir, max_chars, sha, limits = task
+    src, source, out_dir, max_chars, sha, limits, opts = task
     try:
         out_dir = Path(out_dir)
-        files, body, sha = _convert(Path(src), Path(source), out_dir, max_chars, sha, limits)
+        files, body, sha = _convert(Path(src), Path(source), out_dir, max_chars, sha, limits, opts)
         found = []
         # The index stub of a split output holds only file names, so it is not scanned.
         for f in files[1:] if len(files) > 1 else files:
@@ -105,20 +114,27 @@ def _valid_entry(e):
             and isinstance(e.get("tags"), list))
 
 
-def _load_manifest(out_dir, max_chars):
+def _settings(max_chars, opts):
+    """Manifest settings. An option at its default is left out, so old manifests still match."""
+    s = {"max_chars": max_chars}
+    s.update({k: v for k, v in opts.items() if v != DEFAULT_OPTS[k]})
+    return s
+
+
+def _load_manifest(out_dir, settings):
     """Return (entries, reusable). A bad or missing manifest gives no entries."""
     try:
         data = json.loads((out_dir / MANIFEST).read_text(encoding="utf-8"))
         entries = data["entries"]
         if data["version"] != MANIFEST_VERSION or not all(_valid_entry(e) for e in entries.values()):
             return {}, False
-        return entries, data["settings"] == {"max_chars": max_chars}
+        return entries, data["settings"] == settings
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}, False
 
 
-def _save_manifest(out_dir, max_chars, entries):
-    data = {"version": MANIFEST_VERSION, "settings": {"max_chars": max_chars}, "entries": entries}
+def _save_manifest(out_dir, settings, entries):
+    data = {"version": MANIFEST_VERSION, "settings": settings, "entries": entries}
     tmp = out_dir / (MANIFEST + ".tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, out_dir / MANIFEST)
@@ -163,18 +179,23 @@ def _save_baseline(path, items):
 
 
 def run(in_dir, out_dir, max_chars=20000, incremental=False, jobs=1, baseline=None,
-        update_baseline=False, sarif_path=None, limits=None, skip_ext=()):
+        update_baseline=False, sarif_path=None, limits=None, skip_ext=(), comments=True,
+        xlsx_formulas=False, eml_attachments=False):
     """Convert in_dir into out_dir. Return a summary dict and write the reports.
 
     incremental: skip unchanged sources and delete the outputs of removed ones.
     jobs: worker processes. The output does not depend on this number.
     baseline: JSON file of known finding fingerprints to hide.
     skip_ext: extensions to leave for a later run, for example ('.doc', '.xls').
+    comments: read Word comments. xlsx_formulas: show Excel formulas.
+    eml_attachments: convert text-like email attachments.
     """
     in_dir, out_dir = Path(in_dir), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     known = _load_baseline(baseline, allow_missing=update_baseline)
-    entries, reuse = _load_manifest(out_dir, max_chars) if incremental else ({}, False)
+    opts = {"comments": comments, "formulas": xlsx_formulas, "attachments": eml_attachments}
+    settings = _settings(max_chars, opts)
+    entries, reuse = _load_manifest(out_dir, settings) if incremental else ({}, False)
 
     present, skipped, tasks, final = set(), [], [], {}
     files = sorted((p for p in in_dir.rglob("*") if p.is_file()),
@@ -197,7 +218,7 @@ def run(in_dir, out_dir, max_chars=20000, incremental=False, jobs=1, baseline=No
             if e["sha256"] == sha and all((out_dir / o).is_file() for o in e["outputs"]):
                 final[source] = e
                 continue
-        tasks.append((str(src), source, str(out_dir), max_chars, sha, limits))
+        tasks.append((str(src), source, str(out_dir), max_chars, sha, limits, opts))
     unchanged = sorted(final)
 
     converted, errors = [], []
@@ -207,7 +228,7 @@ def run(in_dir, out_dir, max_chars=20000, incremental=False, jobs=1, baseline=No
             # An interrupted run continues from the last save. The manifest grows with the
             # run, so a large run saves less frequently (50 saves at most, 250 files at least).
             if incremental and n % (CHECKPOINT * max(len(tasks) // (50 * CHECKPOINT), 1)) == 0:
-                _save_manifest(out_dir, max_chars, final)
+                _save_manifest(out_dir, settings, final)
         if "error" in r:
             errors.append({"file": r["source"], "error": r["error"]})
             if r["source"] in entries:  # The old output is stale now.
@@ -243,7 +264,7 @@ def run(in_dir, out_dir, max_chars=20000, incremental=False, jobs=1, baseline=No
     if sarif_path:
         sarif.write_sarif(sarif_path, summary)
     if incremental:
-        _save_manifest(out_dir, max_chars, final)
+        _save_manifest(out_dir, settings, final)
     return summary
 
 

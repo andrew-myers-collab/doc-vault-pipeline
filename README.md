@@ -12,12 +12,13 @@ Needs Python 3.10 or later. The core has no dependencies. Two format groups are 
 py -3 -m docvault demo
 ```
 
-This generates synthetic documents in `demo_out/input`, converts them to `demo_out/vault` (incrementally, then a second time to show the skip), and prints the findings. It also writes `demo_out/findings.sarif` and the link index `demo_out/vault/links.md`. To convert your own folder:
+This generates synthetic documents in `demo_out/input`, converts them to `demo_out/vault` (incrementally, then a second time to show the skip, with `--xlsx-formulas` and `--eml-attachments` on), and prints the findings. It also writes `demo_out/findings.sarif` and the link index `demo_out/vault/links.md`. To convert your own folder:
 
 ```
 py -3 -m docvault convert IN_DIR OUT_DIR [--max-chars 20000] [--incremental] [--jobs 4]
         [--baseline FILE [--update-baseline]] [--sarif FILE] [--fail-on-findings]
         [--max-unzipped-mb 256] [--max-zip-ratio 200] [--skip-ext .doc,.xls,.ppt]
+        [--no-comments] [--xlsx-formulas] [--eml-attachments]
 ```
 
 Other command: `py -3 -m docvault samples OUT_DIR` writes only the sample documents. Run the tests with `py -3 -m unittest discover -s tests`.
@@ -25,7 +26,7 @@ Other command: `py -3 -m docvault samples OUT_DIR` writes only the sample docume
 ## Sample output (real run of the demo)
 
 ```
-Converted 9 files, skipped 1, errors 0, findings 5
+Converted 13 files, skipped 1, errors 0, findings 5
 Suppressed: 1 (inline 1, baseline 0)
   engineering/deploy_runbook.docx.md:15 [cloud_access_key] Service account key: AKIA[REDACTED:20]
   engineering/deploy_runbook.docx.md:17 [connection_password] Connection: Server=db.example.test;Database=demo;User Id=demo_user;Password=Dem0[REDACTED:13]
@@ -33,7 +34,7 @@ Suppressed: 1 (inline 1, baseline 0)
   engineering/notes.txt.md:10 [private_key] [REDACTED PRIVATE KEY BLOCK]
   finance/budget.xlsx.md:18 [bearer_token] | api_token | Bearer eyJh[REDACTED:59] |
 Report: demo_out\vault\findings.md
-Second run (incremental): converted 0, unchanged 9
+Second run (incremental): converted 0, unchanged 13
 SARIF: demo_out\findings.sarif
 Link index: demo_out\vault\links.md
 ```
@@ -72,12 +73,40 @@ A run prints a progress line to stderr after each 250 files. With `--incremental
 
 ### More formats
 
-- `.eml`: subject, From, To, Cc and Date, the best text body (plain first, then HTML), and a list of attachment names. Attachments are not read.
-- Word: header and footer text (quoted lines at the top and bottom, repeated text once), merged cells (`gridSpan`, `vMerge`), several paragraphs per cell, nested tables flattened to text.
-- Excel: cells with a date or time number format become ISO text (`2026-01-15`, `2026-03-02 09:30:00`, `18:00:00`). Built-in and custom formats and the 1904 date system work. A plain number stays a number.
+- `.eml`: subject, From, To, Cc and Date, the best text body (plain first, then HTML), and a list of attachment names. Attachments are not read unless you set `--eml-attachments` (see below).
+- Word: header and footer text (quoted lines at the top and bottom, repeated text once), merged cells (`gridSpan`, `vMerge`), several paragraphs per cell, nested tables flattened to text. Hyperlinks, footnotes, comments and content controls are described below.
+- Excel: cells with a date or time number format become ISO text (`2026-01-15`, `2026-03-02 09:30:00`, `18:00:00`). Built-in and custom formats and the 1904 date system work. A plain number stays a number. Formulas, percent, currency and `[h]` formats are described below.
 - HTML: `<a href>` becomes a Markdown link, so the link index sees it.
+- PowerPoint: slide text, and speaker notes (see below).
 - PDF: the text layer of each page under a `## Page N` heading, read with `pypdf`. A PDF with no text layer (a scan) or with a password is listed under `errors`. There is no OCR.
 - Binary Office (`.doc`, `.xls`, `.ppt`): `docvault/office_convert.ps1` has the installed Office save a temporary copy as `.docx`, `.xlsx` or `.pptx`, then the standard converter reads the copy. Office opens the copy read-only with macros disabled and never opens the source file. A file with a password or a damaged file is listed under `errors`. A file that does not finish in 180 seconds is stopped and listed under `errors`.
+
+### Word hyperlinks, footnotes and comments
+
+- A hyperlink becomes `[text](url)`. The tool reads the target from `word/_rels/document.xml.rels`, so the link index sees it. The index drops user info, query and fragment as for any other link. The Markdown text keeps the URL as written, so the secret scanner still checks it.
+- Footnotes go in a `## Footnotes` section (numbered list). Comments go in a `## Comments` section, one `- author: text` line each. Both sections come after the footer lines. The scanner reads them like any other text.
+- `--no-comments` leaves the comments out. Footnotes stay. Hyperlinks inside footnotes and comments stay plain text.
+- A table or paragraph inside a content control (`w:sdt`) is converted, also when controls are nested.
+
+### Excel formulas and number formats
+
+- `--xlsx-formulas` shows a formula cell as `value (=formula)`. Without it, the stored value only. A shared formula that has no text of its own shows the value only.
+- Built-in formats 9 and 10, and any custom format with `%`, show as percent (`12.50%`). The decimals follow the format (`0%` gives none, `0.0%` gives one).
+- Built-in formats 5-8 and 41-44 show as currency text with two decimals and a `$` sign (`$1,234.50`, `-$1,234.50`). A custom currency format is not changed.
+- The format `[h]:mm` (also `[h]:mm:ss`) shows the total hours as `H:MM:SS`, so 1.5 days is `36:00:00`. The older rule stays for `[hh]`, `[m]` and `[s]`: they show a time of day.
+- Numbers with the General format, or with any format not named here, stay raw.
+
+### PowerPoint notes
+
+The speaker notes of a slide go in a `### Notes` section under the slide, one line per paragraph. The tool finds the notes through the slide relationships, so a notes file with a different number still matches its slide. The slide-number placeholder is skipped. A slide without notes looks as before.
+
+### Email attachments
+
+`--eml-attachments` converts text-like attachments (`.txt`, `.csv`, `.md`, `.json`, by file name) of 200 KB or less. Each goes under `### Attachment: name` inside the attachment list, and a `.csv` becomes a table. The attachment list then also shows the size of each file. An attachment over 200 KB, and any other type, is listed with its size only. The tool never writes an attachment as its own file, and the secret scanner checks the converted text. Without the option the output is as before.
+
+```
+py -3 -m docvault convert mail vault --eml-attachments --xlsx-formulas
+```
 
 ### Link index, backlinks and tags
 
@@ -141,11 +170,11 @@ The file is recorded under `errors` as `ZipBombError` and the run goes on. Pytho
 - The 4-character prefix in a preview can still reveal a short or guessable secret. Treat the report as sensitive.
 - A fingerprint is a truncated hash of the secret. Someone who holds the baseline file could test guesses for a weak password. Keep the baseline in a private repository.
 - Anyone who edits a source can add `docvault:ignore` and hide a secret. Review the baseline file and the markers like code. A marker works inside one output file; it does not reach across a split point.
-- Word: headings, lists, tables, headers and footers. No images, comments, footnotes or text boxes. Page-number fields are not text. Tables inside content controls (`w:sdt`) are skipped.
-- Excel: stored values and dates only. No formulas. Other number formats (currency, percent) show the raw number. An elapsed-time format such as `[h]:mm` shows the time of day, not the total hours.
-- PowerPoint: slide text only. The first text on a slide is used as the title. No notes.
-- Email: no attachment content, no inline images, and the header list is fixed to From, To, Cc and Date.
-- Links come from Markdown-style text only (txt, csv, html, eml bodies, and text typed that way in Office files). Word hyperlink relationships are not read.
+- Word: headings, lists, tables, headers and footers, hyperlinks, footnotes and comments. No images or text boxes. Page-number fields are not text. A comment is not tied to the text it marks. Endnotes are not read.
+- Excel: stored values, dates, and the formats named above. Currency is `$` with two decimals for the built-in ids only. Other number formats show the raw number. `[hh]:mm` shows a time of day, not the total hours. Formulas show only with `--xlsx-formulas`, and the tool does not calculate them.
+- PowerPoint: slide text and notes. The first text on a slide is used as the title. Handout masters and comments are not read.
+- Email: attachment content only for txt, csv, md and json up to 200 KB, with `--eml-attachments`. No PDF or Office attachments, no inline images, and the header list is fixed to From, To, Cc and Date.
+- Links come from Markdown-style text only (txt, csv, html, eml bodies, and text typed that way in Office files), plus Word hyperlinks. Excel and PowerPoint hyperlink relationships are not read.
 - Incremental mode trusts the hash taken before conversion. A file that changes during a run is picked up on the next run. It does not check that an existing output file has the right content, only that it exists.
 - The zip guard uses the sizes in the zip directory and does not look inside nested archives.
 - PDF: text layer only. No OCR, no tables, and the line order follows the file, which can differ from the page.

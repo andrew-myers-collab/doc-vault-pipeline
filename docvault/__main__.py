@@ -52,6 +52,11 @@ def main(argv=None):
                    help="zip-bomb limit: total unzipped size per document")
     c.add_argument("--max-zip-ratio", type=int, default=200,
                    help="zip-bomb limit: compression ratio per large entry")
+    c.add_argument("--no-comments", action="store_true", help="leave Word comments out")
+    c.add_argument("--xlsx-formulas", action="store_true",
+                   help="show Excel formulas as 'value (=formula)'")
+    c.add_argument("--eml-attachments", action="store_true",
+                   help="convert text-like email attachments (txt, csv, md, json)")
     g = sub.add_parser("samples", help="generate synthetic sample documents")
     g.add_argument("out_dir")
     d = sub.add_parser("demo", help="generate samples, convert them, print findings")
@@ -66,9 +71,10 @@ def main(argv=None):
     opts = {}
     if args.cmd == "demo":
         root = Path(args.dir)
-        samples.generate(root / "input", extras=True)
+        samples.generate(root / "input", extras=True, rich=True)
         args.in_dir, args.out_dir, args.max_chars = root / "input", root / "vault", 8000
-        opts = {"incremental": True, "jobs": args.jobs, "sarif_path": root / "findings.sarif"}
+        opts = {"incremental": True, "jobs": args.jobs, "sarif_path": root / "findings.sarif",
+                "xlsx_formulas": True, "eml_attachments": True}
     else:
         if args.update_baseline and not args.baseline:
             ap.error("--update-baseline needs --baseline FILE")
@@ -76,6 +82,8 @@ def main(argv=None):
                 "update_baseline": args.update_baseline, "sarif_path": args.sarif,
                 "skip_ext": {"." + e.strip().lower().lstrip(".")
                              for e in args.skip_ext.split(",") if e.strip()},
+                "comments": not args.no_comments, "xlsx_formulas": args.xlsx_formulas,
+                "eml_attachments": args.eml_attachments,
                 "limits": {"max_unzipped": args.max_unzipped_mb * MB,
                            "max_ratio": args.max_zip_ratio}}
     try:
