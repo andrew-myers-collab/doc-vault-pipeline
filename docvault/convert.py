@@ -1,9 +1,11 @@
 """Convert office documents to Markdown. Standard library only."""
 import csv
 import io
+import posixpath
 import re
 import zipfile
 from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from email import policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -15,6 +17,7 @@ A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
 
 # Zip-bomb limits. Sizes use the uncompressed sizes that the zip directory declares.
 DEFAULT_LIMITS = {
@@ -76,20 +79,40 @@ def _read(z, name):
     return ET.fromstring(z.read(name))
 
 
-def _w_text(p):
-    """Join the text runs of one Word paragraph."""
+def _w_text(p, rels=None):
+    """Join the text runs of one Word paragraph. rels maps hyperlink ids to URLs."""
     parts = []
-    for el in p.iter():
-        if el.tag == W + "t":
+    for el in p:
+        if el.tag == W + "hyperlink" and rels and rels.get(el.get(R + "id")):
+            text = _w_text(el)
+            if text.strip():
+                lead, trail = text[:len(text) - len(text.lstrip())], text[len(text.rstrip()):]
+                parts.append(f"{lead}[{text.strip()}]({rels[el.get(R + 'id')]}){trail}")
+                continue
+        elif el.tag == W + "t":
             parts.append(el.text or "")
         elif el.tag == W + "tab":
             parts.append("\t")
         elif el.tag == W + "br":
             parts.append("\n")
+        parts.append(_w_text(el, rels))
     return "".join(parts)
 
 
-def _tbl_rows(tbl):
+def _docx_rels(z):
+    """Hyperlink targets of the main document: {relationship id: URL}."""
+    name = "word/_rels/document.xml.rels"
+    if name not in z.namelist():
+        return {}
+    out = {}
+    for r in _read(z, name).findall(PR + "Relationship"):
+        if r.get("Type", "").endswith("/hyperlink") and r.get("Target"):
+            url = r.get("Target").strip()
+            out[r.get("Id")] = url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+    return out
+
+
+def _tbl_rows(tbl, rels=None):
     """Rows of one Word table. Merged cells keep their column. Nested tables become text."""
     rows = []
     for tr in tbl.findall(W + "tr"):
@@ -104,17 +127,21 @@ def _tbl_rows(tbl):
                 vm = pr.find(W + "vMerge")
                 continued = vm is not None and vm.get(W + "val") != "restart"
             text = "" if continued else " ".join(
-                t for t in (_w_text(p).strip() for p in tc.iter(W + "p")) if t)
+                t for t in (_w_text(p, rels).strip() for p in tc.iter(W + "p")) if t)
             row += [text] + [""] * (span - 1)
         rows.append(row)
     return rows
 
 
-def _docx_blocks(parent):
+def _docx_blocks(parent, rels=None):
     blocks = []
     for el in parent:
-        if el.tag == W + "p":
-            text = _w_text(el).strip()
+        if el.tag == W + "sdt":  # A content control wraps paragraphs, tables or more controls.
+            content = el.find(W + "sdtContent")
+            if content is not None:
+                blocks += _docx_blocks(content, rels)
+        elif el.tag == W + "p":
+            text = _w_text(el, rels).strip()
             if not text:
                 continue
             style = el.find(f"{W}pPr/{W}pStyle")
@@ -126,7 +153,7 @@ def _docx_blocks(parent):
                 text = "- " + text
             blocks.append(text)
         elif el.tag == W + "tbl":
-            blocks.append(md_table(_tbl_rows(el)))
+            blocks.append(md_table(_tbl_rows(el, rels)))
     return blocks
 
 
@@ -144,11 +171,44 @@ def _docx_notes(z, kind):
     return out
 
 
-def docx_to_md(path, limits=None):
+def _docx_paras(root):
+    return " ".join(t for t in (_w_text(p).strip() for p in root.iter(W + "p")) if t)
+
+
+def _docx_footnotes(z):
+    """Footnote texts in file order. Separator notes are not text."""
+    if "word/footnotes.xml" not in z.namelist():
+        return []
+    skip = ("separator", "continuationSeparator", "continuationNotice")
+    texts = [_docx_paras(fn) for fn in _read(z, "word/footnotes.xml").findall(W + "footnote")
+             if fn.get(W + "type") not in skip]
+    return [f"{n}. {t}" for n, t in enumerate((t for t in texts if t), 1)]
+
+
+def _docx_comments(z):
+    """Comments as '- author: text' lines."""
+    if "word/comments.xml" not in z.namelist():
+        return []
+    out = []
+    for c in _read(z, "word/comments.xml").findall(W + "comment"):
+        text = _docx_paras(c)
+        if text:
+            out.append(f"- {c.get(W + 'author') or '(unknown)'}: {text}")
+    return out
+
+
+def docx_to_md(path, limits=None, comments=True):
     with SafeZip(path, limits) as z:
         body = _read(z, "word/document.xml").find(W + "body")
+        rels = _docx_rels(z)
         headers, footers = _docx_notes(z, "header"), _docx_notes(z, "footer")
-    blocks = headers + _docx_blocks(body) + footers
+        foot = _docx_footnotes(z)
+        notes = _docx_comments(z) if comments else []
+        blocks = headers + _docx_blocks(body, rels) + footers
+    if foot:
+        blocks.append("## Footnotes\n\n" + "\n".join(foot))
+    if notes:
+        blocks.append("## Comments\n\n" + "\n".join(notes))
     return "\n\n".join(b for b in blocks if b)
 
 
@@ -184,8 +244,23 @@ def _fmt_kind(code):
     return "date" if has_date else "time" if has_time else None
 
 
+def _num_kind(fid, code):
+    """Classify a number format as 'currency', 'elapsed', 'percent:N' (N decimals) or None."""
+    if code is None:
+        if fid in (9, 10):
+            return f"percent:{0 if fid == 9 else 2}"
+        return "currency" if fid in (5, 6, 7, 8, 41, 42, 43, 44) else None
+    first = re.sub(r'"[^"]*"|\\.', "", code.split(";")[0])
+    if re.search(r"\[h\]", first, re.I):  # Only [h]. The older [hh] rule stays a time of day.
+        return "elapsed"
+    if "%" in first:
+        m = re.search(r"\.(0+)", first)
+        return f"percent:{len(m.group(1)) if m else 0}"
+    return None
+
+
 def _date_styles(z):
-    """For each cell style index, the date kind of its number format, or None."""
+    """For each cell style index, the kind of its number format (date, time, percent...) or None."""
     if "xl/styles.xml" not in z.namelist():
         return []
     root = _read(z, "xl/styles.xml")
@@ -194,8 +269,30 @@ def _date_styles(z):
     kinds = []
     for xf in (xfs if xfs is not None else []):
         fid = int(xf.get("numFmtId", "0"))
-        kinds.append(_fmt_kind(custom[fid]) if fid in custom else BUILTIN_DATE.get(fid))
+        code = custom.get(fid)
+        kinds.append(_num_kind(fid, code) or (_fmt_kind(code) if code is not None
+                                              else BUILTIN_DATE.get(fid)))
     return kinds
+
+
+def _num_text(raw, kind):
+    """Format a stored number as percent, currency or elapsed time. Return raw if not a number."""
+    try:
+        d = Decimal(raw)
+    except InvalidOperation:
+        return raw
+    if not d.is_finite():
+        return raw
+    if kind == "elapsed":
+        secs = int((d * 86400).to_integral_value(ROUND_HALF_UP))
+        h, rest = divmod(abs(secs), 3600)
+        return f"{'-' if secs < 0 else ''}{h}:{rest // 60:02d}:{rest % 60:02d}"
+    if kind == "currency":
+        q = d.quantize(Decimal("0.01"), ROUND_HALF_UP)
+        return f"{'-' if q < 0 else ''}${abs(q):,.2f}"
+    n = int(kind.split(":")[1])
+    q = (d * 100).quantize(Decimal(1).scaleb(-n), ROUND_HALF_UP)
+    return f"{'-' if q < 0 else ''}{abs(q):f}%"
 
 
 def _serial_text(raw, kind, date1904):
@@ -215,7 +312,7 @@ def _serial_text(raw, kind, date1904):
     return dt.strftime(fmt)
 
 
-def xlsx_to_md(path, limits=None):
+def xlsx_to_md(path, limits=None, formulas=False):
     with SafeZip(path, limits) as z:
         shared = _shared_strings(z)
         date_kinds = _date_styles(z)
@@ -244,14 +341,46 @@ def xlsx_to_md(path, limits=None):
                     else:
                         val = v.text or ""
                         s = c.get("s")
-                        if t in (None, "n") and s is not None and int(s) < len(date_kinds) \
-                                and date_kinds[int(s)]:
-                            val = _serial_text(val, date_kinds[int(s)], date1904)
+                        kind = date_kinds[int(s)] if s is not None and int(s) < len(date_kinds) \
+                            else None
+                        if t in (None, "n") and kind:
+                            if kind in ("date", "time", "datetime"):
+                                val = _serial_text(val, kind, date1904)
+                            else:
+                                val = _num_text(val, kind)
+                    f = c.find(S + "f")
+                    if formulas and f is not None and f.text:
+                        val = f"{val} (={f.text})" if val else f"(={f.text})"
                     cells[_col_index(c.get("r"))] = val
                 if cells:
                     rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
             blocks.append(f"## {sh.get('name')}\n\n{md_table(rows)}")
     return "\n\n".join(blocks)
+
+
+def _slide_notes(z, slide):
+    """The speaker notes of one slide, found through its relationships. Empty if none."""
+    rels = posixpath.join("ppt/slides/_rels", posixpath.basename(slide) + ".rels")
+    if rels not in z.namelist():
+        return []
+    for r in _read(z, rels).findall(PR + "Relationship"):
+        if r.get("Type", "").endswith("/notesSlide"):
+            target = r.get("Target", "")
+            name = target.lstrip("/") if target.startswith("/") else \
+                posixpath.normpath(posixpath.join("ppt/slides", target))
+            if name not in z.namelist():
+                return []
+            paras = []
+            for sp in _read(z, name).iter(P + "sp"):
+                ph = sp.find(f"{P}nvSpPr/{P}nvPr/{P}ph")
+                if ph is not None and ph.get("type") == "sldNum":
+                    continue  # The slide number is not a note.
+                for p in sp.iter(A + "p"):
+                    text = "".join(t.text or "" for t in p.iter(A + "t")).strip()
+                    if text:
+                        paras.append(text)
+            return paras
+    return []
 
 
 def pptx_to_md(path, limits=None):
@@ -267,7 +396,11 @@ def pptx_to_md(path, limits=None):
                     paras.append(text)
             title = paras[0] if paras else "(empty)"
             body = "\n".join("- " + p for p in paras[1:])
-            blocks.append(f"## Slide {i}: {title}\n\n{body}".rstrip())
+            block = f"## Slide {i}: {title}\n\n{body}".rstrip()
+            notes = _slide_notes(z, name)
+            if notes:
+                block += "\n\n### Notes\n\n" + "\n".join(notes)
+            blocks.append(block)
     return "\n\n".join(blocks)
 
 
@@ -358,8 +491,14 @@ def _decode(part):
         return raw.decode("utf-8", errors="replace")
 
 
-def eml_to_md(path):
-    """Subject, main headers, the best text body, and a list of attachment names."""
+EML_TEXT_TYPES = {".txt", ".csv", ".md", ".json"}
+EML_ATTACH_MAX = 200 * 1024  # Largest attachment, in bytes, that the converter reads.
+
+
+def eml_to_md(path, attachments=False):
+    """Subject, main headers, the best text body, and a list of attachments.
+
+    attachments: also convert text-like attachments (txt, csv, md, json) up to 200 KB."""
     with open(path, "rb") as f:
         msg = BytesParser(policy=policy.default).parse(f)
 
@@ -375,10 +514,24 @@ def eml_to_md(path):
         if part.get_content_type() == "text/html":
             text = _html_text(text)
         lines += ["", text.strip()]
-    names = [f"- {a.get_filename() or '(unnamed)'} ({a.get_content_type()})"
-             for a in msg.iter_attachments()]
+    names, sections = [], []
+    for a in msg.iter_attachments():
+        name = " ".join((a.get_filename() or "(unnamed)").split())
+        if not attachments:
+            names.append(f"- {name} ({a.get_content_type()})")
+            continue
+        size = len(a.get_payload(decode=True) or b"")
+        readable = posixpath.splitext(name.lower())[1] in EML_TEXT_TYPES
+        over = readable and size > EML_ATTACH_MAX
+        names.append(f"- {name} ({a.get_content_type()}, {size} bytes"
+                     + (", not read: over 200 KB)" if over else ")"))
+        if readable and not over:
+            text = _decode(a).strip()
+            if name.lower().endswith(".csv"):
+                text = md_table(list(csv.reader(io.StringIO(text))))
+            sections += ["", f"### Attachment: {name}", "", text]
     if names:
-        lines += ["", "## Attachments", ""] + names
+        lines += ["", "## Attachments", ""] + names + sections
     return "\n".join(lines).strip()
 
 
