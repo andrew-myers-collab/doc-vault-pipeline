@@ -58,14 +58,14 @@ def office_save(kind, src, dst, fmt, timeout=OFFICE_TIMEOUT):
 
 
 def _legacy(kind, fmt, ext, modern):
-    def convert(path, limits=None):
+    def convert(path, limits=None, **kw):
         tmp = Path(tempfile.mkdtemp(prefix="docvault_"))
         try:
             # A local copy keeps Office away from the source and from long network paths.
             src = tmp / ("in" + Path(path).suffix.lower())
             shutil.copyfile(path, src)
             office_save(kind, src, tmp / ("out" + ext), fmt)
-            return modern(tmp / ("out" + ext), limits)
+            return modern(tmp / ("out" + ext), limits, **kw)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return convert
