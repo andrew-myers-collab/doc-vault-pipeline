@@ -12,16 +12,17 @@ Needs Python 3.10 or later. The core has no dependencies. Two format groups are 
 py -3 -m docvault demo
 ```
 
-This generates synthetic documents in `demo_out/input`, converts them to `demo_out/vault` (incrementally, then a second time to show the skip, with `--xlsx-formulas` and `--eml-attachments` on), and prints the findings. It also writes `demo_out/findings.sarif` and the link index `demo_out/vault/links.md`. To convert your own folder:
+This generates synthetic documents in `demo_out/input`, converts them to `demo_out/vault` (incrementally, then a second time to show the skip, with `--xlsx-formulas` and `--eml-attachments` on), and prints the findings. It also writes `demo_out/findings.sarif` and the link index `demo_out/vault/links.md`, and ends with a `verify` check of the vault. To convert your own folder:
 
 ```
 py -3 -m docvault convert IN_DIR OUT_DIR [--max-chars 20000] [--incremental] [--jobs 4]
         [--baseline FILE [--update-baseline]] [--sarif FILE] [--fail-on-findings]
         [--max-unzipped-mb 256] [--max-zip-ratio 200] [--skip-ext .doc,.xls,.ppt]
         [--no-comments] [--xlsx-formulas] [--eml-attachments]
+        [--detectors FILE] [--today YYYY-MM-DD] [--verify-outputs]
 ```
 
-Other command: `py -3 -m docvault samples OUT_DIR` writes only the sample documents. Run the tests with `py -3 -m unittest discover -s tests`.
+Other commands: `py -3 -m docvault verify OUT_DIR` checks a vault against its manifest. `py -3 -m docvault samples OUT_DIR` writes only the sample documents. Run the tests with `py -3 -m unittest discover -s tests`.
 
 ## Sample output (real run of the demo)
 
@@ -37,6 +38,7 @@ Report: demo_out\vault\findings.md
 Second run (incremental): converted 0, unchanged 13
 SARIF: demo_out\findings.sarif
 Link index: demo_out\vault\links.md
+Verify: 19 outputs, 0 problems
 ```
 
 Each output file looks like this:
@@ -63,7 +65,8 @@ converted: 2026-11-30T21:07:57Z
 - A source that changed or lost an output is converted again.
 - A source that was deleted has its outputs removed. This includes `.parts` folders and folders left empty.
 - A source that now fails to convert has its stale outputs removed and is listed under `errors`.
-- A different `--max-chars` converts everything again. A missing, damaged or edited manifest never deletes files outside `OUT_DIR`.
+- A different `--max-chars`, or a different `--detectors` file, converts everything again. A missing, damaged or edited manifest never deletes files outside `OUT_DIR`.
+- With `--verify-outputs` an output file that no longer matches its recorded hash also counts as damaged, and its source is converted again (see Verify below).
 
 Without `--incremental` the run is a full rebuild. It does not read or write the manifest and removes nothing.
 
@@ -120,7 +123,7 @@ Every run writes `OUT_DIR/links.md` and `links.json`. They hold, for each source
 
 A finding has a fingerprint: a 16-character hash of the source path, the kind and the secret value. It does not change when the line moves.
 
-- `--baseline FILE` hides findings whose fingerprint is in the file. They stay in `findings.json` under `suppressed`.
+- `--baseline FILE` hides findings whose fingerprint is in the file (see Baseline expiry below for dates). They stay in `findings.json` under `suppressed`.
 - `--baseline FILE --update-baseline` writes the current findings to the file (source, kind, fingerprint; no previews). Stale entries drop out. The summary field `baseline_stale` counts entries that no longer match anything.
 - A marker in the source text hides findings on its line: `docvault:ignore`. `docvault:ignore-next-line` hides the next line. Add `[kind,kind]` to limit it, for example `docvault:ignore[high_entropy]`. Put the marker in any visible text: a txt line, a Word paragraph, a spreadsheet cell next to the secret, an email line. An HTML comment is dropped by the converter and does not work.
 
@@ -128,9 +131,35 @@ A finding has a fingerprint: a 16-character hash of the source path, the kind an
 Legacy key, already rotated: AKIAIOSFODNN7EXAMPLE  docvault:ignore
 ```
 
+### Detector rule file
+
+`--detectors FILE` adds your own regex detectors and switches off built-in ones. The file is JSON:
+
+```
+{"detectors": [{"name": "ticket_key", "pattern": "DEMO-KEY-[A-Z0-9]{8}", "severity": "error"}],
+ "disable": ["high_entropy"]}
+```
+
+- `name`: lowercase letters and `_`. It must not repeat a built-in kind. It becomes the finding kind, the SARIF rule id and the name for `docvault:ignore[ticket_key]`.
+- `pattern`: a Python regular expression. If it has a group, group 1 is the secret that the preview hides and the fingerprint covers. Without a group, the whole match is the secret. A pattern that matches empty text is refused.
+- `severity`: `error`, `warning` (default) or `note`. It is the SARIF `level` of the finding.
+- `disable`: built-in kinds to turn off (`private_key`, `cloud_access_key`, `connection_password`, `bearer_token`, `high_entropy`).
+- Custom patterns run after the built-in ones. A text range that a built-in rule already took is not reported twice. Fingerprints, baseline and inline markers work as for built-in kinds. Custom findings add a `severity` key in `findings.json`.
+- A bad regex, an unknown key, an unknown kind in `disable` or a bad severity ends the run with exit code 2.
+
+### Baseline expiry
+
+A baseline entry may hold `"until": "YYYY-MM-DD"`. The entry hides its finding through that day. After it, the finding shows again and the entry goes in `baseline_expired` in `findings.json` and in the console summary. An entry without `until` never expires. `--today DATE` sets the date for the check (default: the current date), for tests and CI. A bad date in the file or in `--today` ends the run with exit code 2. `--update-baseline` keeps the `until` value of every entry that stays, so an expired entry stays expired until you edit it. Add `until` by hand.
+
+### Verify
+
+`py -3 -m docvault verify OUT_DIR` compares each output file with the manifest of an `--incremental` run. The manifest now holds `out_sha256` for every entry: the SHA-256 of each output file. It lists each `MISSING` or `MODIFIED` file and exits `1` when there is any, or when the manifest is missing or damaged. Otherwise it exits `0`. A manifest from an older version has no hashes. It still verifies, but only checks that the files exist, and the command says so.
+
+`convert --incremental --verify-outputs` hashes the outputs of unchanged sources during the run. A source whose output was edited or lost is converted again, so the file is rewritten. Without `--verify-outputs`, incremental mode only checks that the files exist. The check shows edits, not who made them: the manifest sits in the same folder, so someone who can edit both can hide a change.
+
 ### CI: SARIF and exit codes
 
-`--sarif FILE` writes SARIF 2.1.0: one rule per finding kind, one result per finding (`error` for keys, tokens and passwords, `warning` for high entropy), the output file and line, the fingerprint as `partialFingerprints`, and previews that are already redacted. Suppressed findings are included with a `suppressions` entry. Conversion errors go in the invocation notifications.
+`--sarif FILE` writes SARIF 2.1.0: one rule per finding kind, one result per finding (`error` for keys, tokens and passwords, `warning` for high entropy, and the `severity` of a custom detector), the output file and line, the fingerprint as `partialFingerprints`, and previews that are already redacted. Suppressed findings are included with a `suppressions` entry. Conversion errors go in the invocation notifications.
 
 Exit codes: `0` success, `1` a file failed to convert, `2` bad usage or a missing baseline file, `3` unhidden findings when `--fail-on-findings` is set. Code 1 wins over 3. `--update-baseline` never returns 3.
 
@@ -145,6 +174,8 @@ py -3 -m docvault convert docs vault --incremental --baseline known.json --sarif
 - the declared unzipped size is over `--max-unzipped-mb` (default 256 MB, all parts together), or
 - one part of 1 MiB or more compresses better than `--max-zip-ratio` (default 200:1), or
 - it holds more than 10,000 parts.
+
+The tool also opens each archive part inside the file (names ending in `.zip`, `.docx`, `.xlsx`, `.pptx`, `.docm`, `.xlsm`, `.pptm` or `.jar`, for example an embedded workbook) and applies the same ratio check to its parts. The size and part count of each nested archive add to the totals of the outer file, so the limits cover the whole package. Nesting is limited to one level: a nested archive that holds another archive part is refused. A part with an archive name that is not a valid zip file is ignored.
 
 The file is recorded under `errors` as `ZipBombError` and the run goes on. Python limits each read to the size in the zip directory, so a false size in the header cannot make the tool read more.
 
@@ -175,8 +206,9 @@ The file is recorded under `errors` as `ZipBombError` and the run goes on. Pytho
 - PowerPoint: slide text and notes. The first text on a slide is used as the title. Handout masters and comments are not read.
 - Email: attachment content only for txt, csv, md and json up to 200 KB, with `--eml-attachments`. No PDF or Office attachments, no inline images, and the header list is fixed to From, To, Cc and Date.
 - Links come from Markdown-style text only (txt, csv, html, eml bodies, and text typed that way in Office files), plus Word hyperlinks. Excel and PowerPoint hyperlink relationships are not read.
-- Incremental mode trusts the hash taken before conversion. A file that changes during a run is picked up on the next run. It does not check that an existing output file has the right content, only that it exists.
-- The zip guard uses the sizes in the zip directory and does not look inside nested archives.
+- Incremental mode trusts the hash taken before conversion. A file that changes during a run is picked up on the next run. By default it checks only that an output file exists. `--verify-outputs` and `verify` also check the content, using hashes that an old manifest does not hold.
+- A custom detector is a regex that you write. A pattern with heavy backtracking can make the scan slow. The rule file is trusted input.
+- The zip guard uses the sizes in the zip directory. It looks one level into nested archives, finds them by file name only, and reads each nested archive into memory (at most the unzipped limit).
 - PDF: text layer only. No OCR, no tables, and the line order follows the file, which can differ from the page.
 - Binary Office: one Office start per file, so it is slow (some seconds per file). PowerPoint has one instance per user. Do not use PowerPoint during a run, and keep `--jobs 1` when the input holds `.ppt` files that can time out, because the stop of one file can stop the others.
 - Other types (for example `.msg`, `.rtf`, `.docm`, `.xlsm`, images) are skipped and listed in the summary.

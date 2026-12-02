@@ -26,6 +26,8 @@ DEFAULT_LIMITS = {
     "ratio_min_size": 1024 * 1024,      # The ratio check skips entries smaller than this.
     "max_entries": 10000,               # Entries per archive.
 }
+# Parts with these extensions are opened as nested archives, one level deep.
+NESTED_EXT = (".zip", ".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm", ".jar")
 
 
 class ZipBombError(Exception):
@@ -43,24 +45,57 @@ class SafeZip(zipfile.ZipFile):
         lim = {**DEFAULT_LIMITS, **(limits or {})}
         try:
             self._check(self.infolist(), lim)
+            self._check_nested(lim)
         except ZipBombError:
             self.close()
             raise
 
+    def _check_nested(self, lim):
+        """Check each archive part one level deep. Its size and entries add to the totals.
+
+        A nested archive that holds another archive part is refused (depth limit)."""
+        infos = self.infolist()
+        entries, total = len(infos), sum(i.file_size for i in infos)
+        for info in infos:
+            if not info.filename.lower().endswith(NESTED_EXT):
+                continue
+            try:
+                inner = zipfile.ZipFile(io.BytesIO(self.read(info)))
+            except zipfile.BadZipFile:
+                continue  # Not a real archive. The converter never reads this part.
+            with inner:
+                sub = inner.infolist()
+                if any(i.filename.lower().endswith(NESTED_EXT) for i in sub):
+                    raise ZipBombError(f"{info.filename} holds a nested archive: "
+                                       "nesting is limited to one level")
+                entries += len(sub)
+                total += sum(i.file_size for i in sub)
+                if entries > lim["max_entries"]:
+                    raise ZipBombError(f"archive has {entries} entries with nested archives, "
+                                       f"limit {lim['max_entries']}")
+                if total > lim["max_unzipped"]:
+                    raise ZipBombError(f"unzipped size {total} bytes with nested archives is "
+                                       f"over the limit of {lim['max_unzipped']} bytes")
+                self._check_ratio(sub, lim, info.filename + "/")
+
     @staticmethod
-    def _check(infos, lim):
+    def _check_ratio(infos, lim, prefix=""):
+        for i in infos:
+            if i.file_size >= lim["ratio_min_size"]:
+                ratio = i.file_size / max(i.compress_size, 1)
+                if ratio > lim["max_ratio"]:
+                    raise ZipBombError(f"entry {prefix}{i.filename} has compression ratio "
+                                       f"{ratio:.0f}:1, limit {lim['max_ratio']}:1")
+
+    @classmethod
+    def _check(cls, infos, lim):
         if len(infos) > lim["max_entries"]:
             raise ZipBombError(f"archive has {len(infos)} entries, limit {lim['max_entries']}")
         total = sum(i.file_size for i in infos)
         if total > lim["max_unzipped"]:
             raise ZipBombError(f"unzipped size {total} bytes is over the limit "
                                f"of {lim['max_unzipped']} bytes")
-        for i in infos:
-            if i.file_size >= lim["ratio_min_size"]:
-                ratio = i.file_size / max(i.compress_size, 1)
-                if ratio > lim["max_ratio"]:
-                    raise ZipBombError(f"entry {i.filename} has compression ratio "
-                                       f"{ratio:.0f}:1, limit {lim['max_ratio']}:1")
+        cls._check_ratio(infos, lim)
 
 
 def md_table(rows):
