@@ -10,7 +10,7 @@ ERROR_KINDS = {"private_key", "cloud_access_key", "bearer_token", "connection_pa
 def _result(x):
     return {
         "ruleId": x["kind"],
-        "level": "error" if x["kind"] in ERROR_KINDS else "warning",
+        "level": x.get("severity") or ("error" if x["kind"] in ERROR_KINDS else "warning"),
         "message": {"text": f"Possible {x['kind'].replace('_', ' ')}: {x['preview']}"},
         "locations": [{"physicalLocation": {
             "artifactLocation": {"uri": x["file"]},
@@ -21,7 +21,9 @@ def _result(x):
 
 def to_sarif(summary):
     """Build the SARIF log. Suppressed findings stay in it with a suppressions entry."""
-    kinds = sorted({k for k, _, _ in PATTERNS})
+    # Custom kinds come from the detector file, so a kind with no finding still has a rule.
+    kinds = sorted({k for k, _, _ in PATTERNS}
+                   | set(summary.get("detectors", {}).get("names", [])))
     results = [_result(x) for x in summary["findings"]]
     for x in summary.get("suppressed", []):
         r = _result(x)

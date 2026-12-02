@@ -22,11 +22,35 @@ def _print(summary, out_dir):
         inline = sum(1 for x in summary["suppressed"] if x["reason"] == "inline")
         print(f"Suppressed: {len(summary['suppressed'])} (inline {inline}, "
               f"baseline {len(summary['suppressed']) - inline})")
+    if summary.get("baseline_expired"):
+        print(f"Baseline entries expired: {len(summary['baseline_expired'])}")
+        for e in summary["baseline_expired"]:
+            print(f"  EXPIRED {e['source']} [{e['kind']}] until {e['until']} ({e['fingerprint']})")
     for e in summary["errors"]:
         print(f"  ERROR {e['file']}: {e['error']}")
     for x in summary["findings"]:
         print(f"  {x['file']}:{x['line']} [{x['kind']}] {x['preview']}")
     print(f"Report: {Path(out_dir) / 'findings.md'}")
+
+
+def _verify(out_dir):
+    """Print the result of pipeline.verify. Exit 0 when the vault matches the manifest."""
+    try:
+        r = pipeline.verify(out_dir)
+    except ValueError as exc:
+        print(f"docvault: {exc}", file=sys.stderr)
+        return 1
+    for o in r["missing"]:
+        print(f"  MISSING {o}")
+    for o in r["modified"]:
+        print(f"  MODIFIED {o}")
+    bad = len(r["missing"]) + len(r["modified"])
+    print(f"Verified {r['checked']} outputs of {r['sources']} sources: "
+          f"{bad} problems (missing {len(r['missing'])}, modified {len(r['modified'])})")
+    if r["unhashed"]:
+        print(f"Note: {r['unhashed']} sources have no output hash (old manifest). "
+              "Existence only was checked for them.")
+    return 1 if bad else 0
 
 
 def main(argv=None):
@@ -57,6 +81,14 @@ def main(argv=None):
                    help="show Excel formulas as 'value (=formula)'")
     c.add_argument("--eml-attachments", action="store_true",
                    help="convert text-like email attachments (txt, csv, md, json)")
+    c.add_argument("--detectors", metavar="FILE",
+                   help="JSON file with custom detectors and built-in kinds to disable")
+    c.add_argument("--today", metavar="DATE",
+                   help="date (YYYY-MM-DD) for baseline expiry, default: today")
+    c.add_argument("--verify-outputs", action="store_true",
+                   help="with --incremental: convert again a source whose output was edited")
+    v = sub.add_parser("verify", help="check the vault outputs against the manifest")
+    v.add_argument("out_dir")
     g = sub.add_parser("samples", help="generate synthetic sample documents")
     g.add_argument("out_dir")
     d = sub.add_parser("demo", help="generate samples, convert them, print findings")
@@ -68,6 +100,8 @@ def main(argv=None):
         files = samples.generate(args.out_dir)
         print(f"Wrote {len(files)} sample files to {args.out_dir}")
         return 0
+    if args.cmd == "verify":
+        return _verify(args.out_dir)
     opts = {}
     if args.cmd == "demo":
         root = Path(args.dir)
@@ -78,12 +112,15 @@ def main(argv=None):
     else:
         if args.update_baseline and not args.baseline:
             ap.error("--update-baseline needs --baseline FILE")
+        if args.verify_outputs and not args.incremental:
+            ap.error("--verify-outputs needs --incremental")
         opts = {"incremental": args.incremental, "jobs": args.jobs, "baseline": args.baseline,
                 "update_baseline": args.update_baseline, "sarif_path": args.sarif,
                 "skip_ext": {"." + e.strip().lower().lstrip(".")
                              for e in args.skip_ext.split(",") if e.strip()},
                 "comments": not args.no_comments, "xlsx_formulas": args.xlsx_formulas,
-                "eml_attachments": args.eml_attachments,
+                "eml_attachments": args.eml_attachments, "detectors": args.detectors,
+                "today": args.today, "verify_outputs": args.verify_outputs,
                 "limits": {"max_unzipped": args.max_unzipped_mb * MB,
                            "max_ratio": args.max_zip_ratio}}
     try:
@@ -98,6 +135,8 @@ def main(argv=None):
               f"unchanged {len(again['unchanged'])}")
         print(f"SARIF: {opts['sarif_path']}")
         print(f"Link index: {Path(args.out_dir) / 'links.md'}")
+        r = pipeline.verify(args.out_dir)
+        print(f"Verify: {r['checked']} outputs, {len(r['missing']) + len(r['modified'])} problems")
     if summary["errors"]:
         return 1
     if args.cmd == "convert" and args.fail_on_findings and not args.update_baseline \
